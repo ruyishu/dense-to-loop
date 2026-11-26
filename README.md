@@ -1,6 +1,8 @@
 # Dense-to-Loop
 
-把预训练好的 Qwen3-1.7B-Base 转成两次执行同一套权重的 Transformer，再直接用冻结的 Qwen3-8B 做 on-policy distillation。学生转换后的第一步更新来自 OPD。训练中由学生生成回答，老师在学生实际走过的前缀上提供下一 token 的概率。
+把预训练好的 Dense Qwen3 转成权重共享的 Recurrent Loop 模型，并用冻结的 Qwen3-8B 做 on-policy distillation（OPD）。支持半层循环（`--loop-start`）、去重复自注意力（`--no-double-self`）、终态读出与早退联合监督（`--readout last --per-depth-loss`）、跨层 KV 共享（`--kv-map`）、物理层裁剪（`--keep-layers`）以及跨主机 HTTP 教师打分服务（`teacher-serve`）。
+
+> 最新实验情况、L20 推理显存/吞吐基准与 Pilot → v9 全量对比结论见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)。
 
 ## 最小 GPU demo
 

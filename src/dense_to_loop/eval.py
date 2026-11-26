@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from .data import prompt_ids, read_jsonl, write_jsonl
-from .model import generate
+from .model import generate_batch
 
 
 def correct_answer(response, answer):
@@ -26,12 +26,20 @@ def evaluate(args, student, tokenizer, valid, eos):
     if any(row.get("answer") in (None, "") for row in samples):
         raise ValueError("Each evaluation row requires a reference answer")
     student.eval()
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    batch_size = getattr(args, "batch", 1)
+    tasks = [
+        (i, row, j, prompt_ids(tokenizer, row["prompt"], args.thinking))
+        for i, row in enumerate(samples)
+        for j in range(args.samples)
+    ]
     records = []
     before = time.perf_counter()
-    for i, row in enumerate(samples):
-        prefix = prompt_ids(tokenizer, row["prompt"])
-        for j in range(args.samples):
-            answer = generate(student, prefix, valid, eos, args.max_new, args.temperature, args.depth)
+    for start in range(0, len(tasks), batch_size):
+        group = tasks[start:start + batch_size]
+        answers = generate_batch(student, [x[3] for x in group], valid, eos,
+                                 args.max_new, args.temperature, args.depth, pad_id=pad_id)
+        for (i, row, j, prefix), answer in zip(group, answers):
             response_ids = answer[:-1] if answer[-1] in eos else answer
             response = tokenizer.decode(response_ids, skip_special_tokens=False)
             records.append({"id": row.get("id", i), "sample": j, "correct": correct_answer(response, str(row["answer"])),
@@ -44,6 +52,9 @@ def evaluate(args, student, tokenizer, valid, eos):
                "accuracy": sum(x["correct"] for x in records) / len(records),
                "mean_output_tokens": sum(x["output_tokens"] for x in records) / len(records),
                "truncation_rate": sum(x["truncated"] for x in records) / len(records),
+               "ended_rate": sum(not x["truncated"] for x in records) / len(records),
+               "boxed_rate": sum("\\boxed" in x["response"] for x in records) / len(records),
+               "thinking": args.thinking,
                "wall_seconds_including_grading": time.perf_counter() - before}
     path.with_suffix(path.suffix + ".summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

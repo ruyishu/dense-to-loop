@@ -64,10 +64,16 @@ def dataset_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def prompt_ids(tokenizer, prompt):
-    messages = [{"role": "user", "content": prompt + "\nPut your final answer in \\boxed{} ."}]
+def prompt_ids(tokenizer, prompt, thinking=False):
+    # Qwen3's thinking mode runs past the training rollout budget and leaves the
+    # teacher text truncated before any \boxed{} answer appears, so it is off by
+    # default; older checkpoints carry thinking=True in their config.
+    # MATH-style pools carry the instruction already; appending it twice skews
+    # the answer length the teacher learns to produce.
+    suffix = "" if "\\boxed" in prompt else "\nPut your final answer in \\boxed{} ."
+    messages = [{"role": "user", "content": prompt + suffix}]
     result = tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=True, enable_thinking=True,
+        messages, tokenize=True, add_generation_prompt=True, enable_thinking=thinking,
         return_dict=False,
     )
     return list(result)

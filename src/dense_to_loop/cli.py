@@ -1,5 +1,6 @@
 import argparse
 import json
+import urllib.request
 from pathlib import Path
 
 import torch
@@ -9,6 +10,7 @@ from transformers import AutoTokenizer
 from .data import prepare_data, prepare_math500
 from .eval import evaluate, paired_report
 from .model import load_student
+from .remote import LocalTeacher, RemoteTeacher, serve
 from .train import atomic_save, loss_sum, train
 
 
@@ -30,16 +32,21 @@ def resolve_revision(name, revision):
     return model_info(name, revision=revision).sha
 
 
+def valid_mask(vocab, size, device):
+    ids = sorted(set(vocab.values()))
+    if not ids or ids[0] < 0 or ids[-1] >= size:
+        raise ValueError("Tokenizer IDs exceed the LM head vocabulary")
+    valid = torch.zeros(size, dtype=torch.bool, device=device)
+    valid[ids] = True
+    return valid
+
+
 def compatible_tokens(student, student_tokenizer, teacher_tokenizer):
     student_vocab = student_tokenizer.get_vocab()
     if student_vocab != teacher_tokenizer.get_vocab():
         raise ValueError("The teacher and student tokenizer vocabularies differ")
     size = student.head.weight.size(0)
-    ids = sorted(set(student_vocab.values()))
-    if not ids or ids[0] < 0 or ids[-1] >= size:
-        raise ValueError("Tokenizer IDs exceed the LM head vocabulary")
-    valid = torch.zeros(size, dtype=torch.bool, device=student.device)
-    valid[ids] = True
+    valid = valid_mask(student_vocab, size, student.device)
     eos = {teacher_tokenizer.eos_token_id}
     if "<|im_end|>" in student_vocab:
         eos.add(student_vocab["<|im_end|>"])
@@ -61,9 +68,26 @@ def common(parser):
     parser.add_argument("--student-revision")
     parser.add_argument("--teacher", default=DEFAULT_TEACHER)
     parser.add_argument("--teacher-revision")
+    parser.add_argument("--teacher-url", help="Score and sample through a teacher served on another host")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hardware", choices=HARDWARE, default="1xh20")
     parser.add_argument("--dense", action="store_true")
+    parser.add_argument("--thinking", action="store_true",
+                        help="Enable Qwen3 thinking mode (checkpoints pin their own value)")
+    parser.add_argument("--residual-updater", action="store_true",
+                        help="Use a residual-gated InputUpdater so round 2 starts near embedding")
+    parser.add_argument("--init-gate", type=float, default=0.05,
+                        help="Initial residual gate value when --residual-updater is set")
+    parser.add_argument("--keep-layers",
+                        help="Comma-separated layer indices to retain from the pretrained student")
+    parser.add_argument("--kv-map",
+                        help="Comma-separated KV source layer index per layer for cross-layer KV sharing")
+    parser.add_argument("--loop-start", type=int, default=0,
+                        help="Layer index where round 2 begins looping")
+    parser.add_argument("--no-double-self", action="store_true",
+                        help="Exclude round-1 self-key on the current token in round-2 attention")
+    parser.add_argument("--readout", choices=("avg", "last"), default="avg",
+                        help="Read out averaged depth probabilities or only the final depth")
 
 
 def arguments(argv):
@@ -96,9 +120,20 @@ def arguments(argv):
     training.add_argument("--max-new", type=positive, default=256)
     training.add_argument("--chunk", type=positive, default=32)
     training.add_argument("--lr", type=float, default=1e-5)
+    training.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    training.add_argument("--updater-lr", type=float,
+                          help="Optional separate learning rate for the loop InputUpdater parameters")
     training.add_argument("--save-every", type=int, default=0)
+    training.add_argument("--save-milestones", nargs="+", type=positive, default=(),
+                          help="Save model-only snapshots when token count reaches each milestone")
     training.add_argument("--log-rollouts", action="store_true")
     training.add_argument("--updater-only", action="store_true")
+    training.add_argument("--kl", choices=("fkl", "rkl"), default="fkl")
+    training.add_argument("--rollout-batch", type=positive, default=1)
+    training.add_argument("--final-weight", type=float, default=1.0,
+                          help="Loss weight on the answer's last position (the stop token)")
+    training.add_argument("--per-depth-loss", action="store_true",
+                          help="Supervise both the 2-round mixture and round 2 directly")
     evaluation = commands.add_parser("eval")
     common(evaluation)
     evaluation.add_argument("--checkpoint")
@@ -109,6 +144,7 @@ def arguments(argv):
     evaluation.add_argument("--samples", type=positive, default=1)
     evaluation.add_argument("--limit", type=positive)
     evaluation.add_argument("--temperature", type=float, default=0.0)
+    evaluation.add_argument("--batch", type=positive, default=1)
     probe = commands.add_parser("probe")
     common(probe)
     probe.add_argument("--checkpoint", required=True)
@@ -119,6 +155,12 @@ def arguments(argv):
     report.add_argument("--left", required=True)
     report.add_argument("--right", required=True)
     report.add_argument("--seed", type=int, default=42)
+    server = commands.add_parser("teacher-serve")
+    server.add_argument("--teacher", default=DEFAULT_TEACHER)
+    server.add_argument("--teacher-revision")
+    server.add_argument("--hardware", choices=HARDWARE, default="1xh20")
+    server.add_argument("--host", default="0.0.0.0")
+    server.add_argument("--port", type=int, default=8901)
     return parser.parse_args(argv)
 
 
@@ -141,6 +183,16 @@ def main(argv=None):
     if args.command == "report":
         paired_report(args.left, args.right, args.seed)
         return
+    if args.command == "teacher-serve":
+        _, teacher_device, _ = check_hardware(args.hardware, True)
+        dtype = torch.float32 if args.hardware == "cpu" else torch.bfloat16
+        revision = resolve_revision(args.teacher, args.teacher_revision)
+        tokenizer = AutoTokenizer.from_pretrained(args.teacher, revision=revision)
+        model = load_student(args.teacher, revision, dtype, [teacher_device], loop=False)
+        model.requires_grad_(False).eval()
+        valid = valid_mask(tokenizer.get_vocab(), model.head.weight.size(0), model.device)
+        serve(LocalTeacher(model, valid), valid.numel(), args.host, args.port)
+        return
     devices, teacher_device, gpu_ids = check_hardware(args.hardware, args.command in ("doctor", "train", "probe"))
     if args.command == "doctor":
         results = [{"device": i, "name": torch.cuda.get_device_name(i),
@@ -154,8 +206,8 @@ def main(argv=None):
         checkpoint_path = str(Path(args.output) / "last.pt") if args.resume else args.init
         if not checkpoint_path and not args.dense:
             raise SystemExit("Create a zero-step checkpoint with d2l convert and pass it as --init")
-        if args.lr <= 0 or args.save_every < 0:
-            raise SystemExit("Expected positive --lr and non-negative --save-every")
+        if args.lr <= 0 or args.save_every < 0 or (args.updater_lr is not None and args.updater_lr <= 0):
+            raise SystemExit("Expected positive --lr / --updater-lr and non-negative --save-every")
     elif args.command in ("eval", "probe"):
         checkpoint_path = args.checkpoint
         if args.command == "eval" and args.temperature < 0:
@@ -166,14 +218,49 @@ def main(argv=None):
         args.student, args.student_revision = config["student"], config["student_revision"]
         args.teacher, args.teacher_revision = config["teacher"], config["teacher_revision"]
         args.dense = not config["loop"]
+        args.thinking = bool(config.get("thinking", True))
+        args.residual_updater = bool(config.get("residual_updater", False))
+        args.init_gate = float(config.get("init_gate", 0.05))
+        args.loop_start = int(config.get("loop_start", 0))
+        args.no_double_self = bool(config.get("no_double_self", False))
+        args.readout = config.get("readout", "avg")
+        keep_layers = config.get("keep_layers")
+        kv_map = config.get("kv_map")
+    else:
+        raw_keep = getattr(args, "keep_layers", None)
+        keep_layers = [int(x) for x in raw_keep.split(",") if x.strip()] if raw_keep else None
+        raw_kv = getattr(args, "kv_map", None)
+        kv_map = [int(x) for x in raw_kv.split(",") if x.strip()] if raw_kv else None
     if args.command == "train" and args.updater_only and args.dense:
         raise SystemExit("--updater-only requires a loop student")
     dtype = torch.float32 if args.hardware == "cpu" else torch.bfloat16
     student_revision = resolve_revision(args.student, args.student_revision)
     teacher_revision = resolve_revision(args.teacher, args.teacher_revision)
     metadata = {"student": args.student, "student_revision": student_revision, "teacher": args.teacher,
-                "teacher_revision": teacher_revision, "loop": not args.dense, "dtype": str(dtype)}
-    student = load_student(args.student, student_revision, dtype, devices, loop=not args.dense)
+                "teacher_revision": teacher_revision, "loop": not args.dense, "dtype": str(dtype),
+                "thinking": args.thinking}
+    if getattr(args, "residual_updater", False):
+        metadata["residual_updater"] = True
+        if getattr(args, "init_gate", 0.05) != 0.05:
+            metadata["init_gate"] = args.init_gate
+    if keep_layers is not None:
+        metadata["keep_layers"] = keep_layers
+    if kv_map is not None:
+        metadata["kv_map"] = kv_map
+    if getattr(args, "loop_start", 0):
+        metadata["loop_start"] = args.loop_start
+    if getattr(args, "no_double_self", False):
+        metadata["no_double_self"] = True
+    if getattr(args, "readout", "avg") != "avg":
+        metadata["readout"] = args.readout
+    student = load_student(args.student, student_revision, dtype, devices, loop=not args.dense,
+                           residual_updater=getattr(args, "residual_updater", False),
+                           init_gate=getattr(args, "init_gate", 0.05),
+                           loop_start=getattr(args, "loop_start", 0),
+                           no_double_self=getattr(args, "no_double_self", False),
+                           readout=getattr(args, "readout", "avg"),
+                           keep_layers=keep_layers,
+                           kv_map=kv_map)
     if args.command == "convert":
         if args.dense:
             raise SystemExit("convert expects a loop student")
@@ -183,8 +270,10 @@ def main(argv=None):
         print(json.dumps({"init": args.output, **metadata}))
         return
     if payload is not None:
-        if args.command == "train" and not args.resume and (payload["step"] != 0 or "updater" not in payload):
-            raise SystemExit("--init expects the zero-step output of convert")
+        if args.command == "train" and not args.resume and "model" not in payload and (
+            payload["step"] != 0 or "updater" not in payload
+        ):
+            raise SystemExit("--init expects the zero-step output of convert or a saved model checkpoint")
         if "model" in payload:
             student.load_state_dict(payload["model"])
             payload.pop("model")
@@ -197,10 +286,17 @@ def main(argv=None):
         args.depth = args.depth or (1 if args.dense else 2)
         evaluate(args, student, tokenizer, valid, eos)
         return
-    teacher = load_student(args.teacher, teacher_revision, dtype, [teacher_device], loop=False)
-    teacher.requires_grad_(False).eval()
-    if teacher.head.weight.size(0) != valid.numel():
-        raise ValueError("Teacher and student LM head vocabulary sizes differ")
+    if args.teacher_url:
+        info = json.loads(urllib.request.urlopen(args.teacher_url.rstrip("/") + "/info", timeout=120).read())
+        if info["vocab"] != valid.numel():
+            raise ValueError(f"Remote teacher vocabulary {info['vocab']} differs from the student's {valid.numel()}")
+        teacher = RemoteTeacher(args.teacher_url, info["vocab"])
+    else:
+        model = load_student(args.teacher, teacher_revision, dtype, [teacher_device], loop=False)
+        model.requires_grad_(False).eval()
+        if model.head.weight.size(0) != valid.numel():
+            raise ValueError("Teacher and student LM head vocabulary sizes differ")
+        teacher = LocalTeacher(model, valid)
     if args.command == "probe":
         student.eval()
         sums = {depth: 0.0 for depth in ((1,) if args.dense else (1, 2))}
